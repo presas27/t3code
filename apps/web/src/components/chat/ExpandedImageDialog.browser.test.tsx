@@ -276,6 +276,103 @@ describe("ExpandedImageDialog", () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it("draws rectangles and circles, straightens a shaky line, and erases a box by its edge", async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 200;
+    canvas.height = 120;
+    const src = canvas.toDataURL("image/png");
+    const file = new File([await (await fetch(src)).blob()], "shot.png", { type: "image/png" });
+    const save = vi.fn(async (saved: File) => ({ src, file: saved }));
+    await using screen = await render(
+      <ExpandedImageDialog
+        preview={{
+          images: [
+            {
+              src,
+              name: "shot.png",
+              mimeType: "image/png",
+              edit: { file, save, name: "shot.png", mimeType: "image/png" },
+            },
+          ],
+          index: 0,
+        }}
+        onClose={vi.fn()}
+      />,
+      { router: false },
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Draw on image" }));
+    const overlay = screen.getByRole("img", { name: "Draw on shot.png" });
+    await expect.element(overlay).toBeVisible();
+    const frame = window.frameElement?.getBoundingClientRect() ?? { left: 0, top: 0 };
+    const box = overlay.element().getBoundingClientRect();
+    const mouse = (type: "mousePressed" | "mouseMoved" | "mouseReleased", x: number, y: number) =>
+      cdp().send("Input.dispatchMouseEvent", {
+        type,
+        x: frame.left + box.left + x,
+        y: frame.top + box.top + y,
+        button: "left",
+        buttons: type === "mouseReleased" ? 0 : 1,
+        clickCount: 1,
+      });
+    const drag = async (points: ReadonlyArray<readonly [number, number]>) => {
+      const [first, ...rest] = points;
+      await mouse("mousePressed", first![0], first![1]);
+      for (const [x, y] of rest) await mouse("mouseMoved", x, y);
+      await mouse("mouseReleased", rest.at(-1)![0], rest.at(-1)![1]);
+    };
+    const paths = () => [...overlay.element().querySelectorAll(":scope > path")];
+
+    await userEvent.keyboard("r");
+    await drag([
+      [20, 20],
+      [60, 40],
+      [90, 60],
+    ]);
+    await vi.waitFor(() => expect(paths()).toHaveLength(1));
+    expect(paths()[0]!.getAttribute("d")).toMatch(/^M [\d.]+ [\d.]+ H .* Z$/);
+
+    await userEvent.click(screen.getByRole("button", { name: "Draw a circle (O)" }));
+    await drag([
+      [110, 20],
+      [150, 70],
+    ]);
+    await vi.waitFor(() => expect(paths()).toHaveLength(2));
+    expect(paths()[1]!.getAttribute("d")).toContain(" A ");
+
+    await userEvent.keyboard("d");
+    await drag([
+      [20, 100],
+      [60, 103],
+      [100, 98],
+      [140, 102],
+    ]);
+    await vi.waitFor(() => expect(paths()).toHaveLength(3));
+    const line = paths()[2]!.getAttribute("d")!;
+    expect(line).not.toContain("Q");
+    const [, y1, y2] = /^M [\d.]+ ([\d.]+) L [\d.]+ ([\d.]+)$/.exec(line) ?? [];
+    expect(y1).toBe(y2);
+    // The first Undo brings back the stroke as drawn.
+    await userEvent.keyboard("{Meta>}z{/Meta}");
+    await vi.waitFor(() => expect(paths()[2]!.getAttribute("d")).toContain("Q"));
+    expect(paths()).toHaveLength(3);
+
+    // The inside of the rectangle is not the rectangle; its edge is.
+    await userEvent.keyboard("e");
+    await drag([
+      [55, 40],
+      [55, 40],
+    ]);
+    expect(paths()).toHaveLength(3);
+    await drag([
+      [20, 40],
+      [20, 40],
+    ]);
+    await vi.waitFor(() => expect(paths()).toHaveLength(2));
+
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+  });
+
   it("Enter saves after using the canvas following a toolbar click", async () => {
     const canvas = document.createElement("canvas");
     canvas.width = 64;

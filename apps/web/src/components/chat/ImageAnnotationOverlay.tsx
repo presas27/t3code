@@ -5,9 +5,23 @@ import {
   strokeBounds,
   type StrokeGeometry,
 } from "~/lib/annotationStroke";
+import {
+  type AnnotationShape,
+  shapeBox,
+  shapePath,
+  straightenStroke,
+} from "~/lib/annotationShapes";
 import type { PreviewAnnotationPoint, PreviewAnnotationRect } from "@t3tools/contracts";
 import { useGT } from "gt-react";
-import { EraserIcon, MoveUpRightIcon, PencilIcon, TypeIcon, Undo2Icon } from "lucide-react";
+import {
+  CircleIcon,
+  EraserIcon,
+  MoveUpRightIcon,
+  PencilIcon,
+  SquareIcon,
+  TypeIcon,
+  Undo2Icon,
+} from "lucide-react";
 import { use, useEffect, useEffectEvent, useRef, useState, type PointerEvent } from "react";
 
 import { isContextMenuOpen } from "../../contextMenuFallback";
@@ -19,7 +33,14 @@ import { Input } from "../ui/input";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import { ZoomableImageNaturalSize } from "./ZoomableImage";
 
-const TOOL_SHORTCUTS = { d: "draw", e: "erase", a: "arrow", t: "text" } as const;
+const TOOL_SHORTCUTS = {
+  d: "draw",
+  e: "erase",
+  a: "arrow",
+  r: "rect",
+  o: "ellipse",
+  t: "text",
+} as const;
 type AnnotationTool = (typeof TOOL_SHORTCUTS)[keyof typeof TOOL_SHORTCUTS];
 
 /** The stored result of an edit: the new bytes and a URL that shows them. */
@@ -48,7 +69,8 @@ type DrawnStroke = {
   readonly path: string;
 } & (
   | { readonly kind: "draw"; readonly bounds: PreviewAnnotationRect }
-  | { readonly kind: "arrow" }
+  // Outlines are erased by hitting their stroke, so a big box never swallows the marks inside it.
+  | { readonly kind: "arrow" | AnnotationShape }
 );
 
 interface TextLabel extends PreviewAnnotationPoint {
@@ -73,7 +95,7 @@ interface LabelDraft {
 }
 
 interface ActiveStroke {
-  readonly kind: "draw" | "arrow";
+  readonly kind: "draw" | "arrow" | AnnotationShape;
   readonly pointerId: number;
   readonly color: string;
   readonly width: number;
@@ -87,6 +109,8 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 // The browser panel's Draw tool paints 4 CSS pixels wide in its theme's primary color.
 const STROKE_SCREEN_WIDTH = 4;
 const LABEL_SCREEN_SIZE = 20;
+// Freehand strokes at least this long straighten when they were meant to be a line.
+const STRAIGHTEN_SCREEN_LENGTH = 24;
 const LABEL_FONT_FAMILY = "system-ui, sans-serif";
 const LABEL_FONT_WEIGHT = 600;
 const PRIMARY_COLOR = "var(--primary)";
@@ -419,11 +443,11 @@ export function ImageAnnotationOverlay({
     event.preventDefault();
     const { x, y, scale } = toViewPoint(event);
     if (tool === "erase") {
-      const arrowId =
-        event.target instanceof SVGPathElement ? event.target.dataset.arrow : undefined;
+      const outlineId =
+        event.target instanceof SVGPathElement ? event.target.dataset.outline : undefined;
       const index = marks.findLastIndex((mark) => {
-        if (mark.kind === "arrow") return arrowId === String(mark.id);
-        if (arrowId !== undefined) return false;
+        if (!("bounds" in mark)) return outlineId === String(mark.id);
+        if (outlineId !== undefined) return false;
         const { bounds } = mark;
         return (
           x >= bounds.x &&
@@ -470,14 +494,37 @@ export function ImageAnnotationOverlay({
     onStatusChange({ dirty: true, saving });
   };
 
+  const outlinePath = (
+    active: ActiveStroke,
+    point: PreviewAnnotationPoint,
+    square: boolean,
+  ): string | null => {
+    const start = active.geometry.points[0]!;
+    if (active.kind === "arrow") return arrowPath(start, point, active.width, naturalSize);
+    if (active.kind === "draw") return null;
+    const box = shapeBox(start, point, naturalSize, active.width * 2, square);
+    return box && shapePath(active.kind, box);
+  };
+
+  // A freehand stroke that was meant as a line, like a shaky underline, lands perfectly straight.
+  const straightenedPath = (active: ActiveStroke) => {
+    const line = straightenStroke(
+      active.geometry.points,
+      (STRAIGHTEN_SCREEN_LENGTH * active.width) / STROKE_SCREEN_WIDTH,
+    );
+    if (!line) return null;
+    const straight = startStroke(line.from);
+    addStrokePoint(straight, line.to);
+    return { path: openStrokePath(straight), bounds: strokeBounds(straight, active.width) };
+  };
+
   // Strokes paint straight into the SVG on pointer input, so drawing never re-renders React.
   const onPointerMove = (event: PointerEvent<SVGSVGElement>) => {
     const active = activeStrokeRef.current;
     if (!active || active.pointerId !== event.pointerId) return;
     const { x, y } = toViewPoint(event);
-    if (active.kind === "arrow") {
-      const path = arrowPath(active.geometry.points[0]!, { x, y }, active.width, naturalSize);
-      active.path.setAttribute("d", path ?? "");
+    if (active.kind !== "draw") {
+      active.path.setAttribute("d", outlinePath(active, { x, y }, event.shiftKey) ?? "");
       return;
     }
     const closedPath = addStrokePoint(active.geometry, { x, y });
@@ -494,29 +541,37 @@ export function ImageAnnotationOverlay({
     if (!active || active.pointerId !== event.pointerId) return;
     activeStrokeRef.current = null;
     active.group.remove();
+    const base = { id: nextMarkIdRef.current + 1, color: active.color, width: active.width };
+    if (active.kind === "draw") {
+      if (active.geometry.points.length < 2) {
+        onStatusChange({ dirty: marks.length > 0, saving });
+        return;
+      }
+      const freehand: DrawnStroke = {
+        ...base,
+        kind: "draw",
+        path: [...active.closedPaths, openStrokePath(active.geometry)].join(" "),
+        bounds: strokeBounds(active.geometry, active.width),
+      };
+      const straight = straightenedPath(active);
+      nextMarkIdRef.current = base.id;
+      if (!straight) {
+        commit([...marks, freehand]);
+        return;
+      }
+      // The first Undo brings back the stroke as drawn, for a curve that was meant to be one.
+      setHistory((current) => [...current, marks, [...marks, freehand]]);
+      showMarks([...marks, { ...freehand, ...straight }]);
+      return;
+    }
     const path =
-      active.kind === "arrow"
-        ? event.type === "pointerup" &&
-          arrowPath(active.geometry.points[0]!, toViewPoint(event), active.width, naturalSize)
-        : active.geometry.points.length >= 2 &&
-          [...active.closedPaths, openStrokePath(active.geometry)].join(" ");
+      event.type === "pointerup" && outlinePath(active, toViewPoint(event), event.shiftKey);
     if (!path) {
       onStatusChange({ dirty: marks.length > 0, saving });
       return;
     }
-    nextMarkIdRef.current += 1;
-    commit([
-      ...marks,
-      {
-        ...(active.kind === "arrow"
-          ? { kind: "arrow" }
-          : { kind: "draw", bounds: strokeBounds(active.geometry, active.width) }),
-        id: nextMarkIdRef.current,
-        color: active.color,
-        width: active.width,
-        path,
-      },
-    ]);
+    nextMarkIdRef.current = base.id;
+    commit([...marks, { ...base, kind: active.kind, path }]);
   };
 
   const colorLabels: Record<string, string> = {
@@ -540,7 +595,7 @@ export function ImageAnnotationOverlay({
         role="img"
         className={cn(
           "absolute inset-0 size-full touch-none rounded-lg",
-          tool === "draw" || tool === "arrow"
+          tool === "draw" || tool === "arrow" || tool === "rect" || tool === "ellipse"
             ? "cursor-crosshair"
             : tool === "text"
               ? "cursor-text"
@@ -560,7 +615,7 @@ export function ImageAnnotationOverlay({
           ) : (
             <path
               key={mark.id}
-              data-arrow={mark.kind === "arrow" ? mark.id : undefined}
+              data-outline={mark.kind === "draw" ? undefined : mark.id}
               d={mark.path}
               stroke={mark.color}
               strokeWidth={mark.width}
@@ -627,6 +682,14 @@ export function ImageAnnotationOverlay({
             <ToggleGroupItem value="arrow" aria-label={gt`Draw an arrow (A)`}>
               <MoveUpRightIcon />
               <span className="max-lg:sr-only">{gt`Arrow`}</span>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="rect" aria-label={gt`Draw a rectangle (R)`}>
+              <SquareIcon />
+              <span className="max-lg:sr-only">{gt({ context: "drawing tool" })`Rectangle`}</span>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="ellipse" aria-label={gt`Draw a circle (O)`}>
+              <CircleIcon />
+              <span className="max-lg:sr-only">{gt({ context: "drawing tool" })`Circle`}</span>
             </ToggleGroupItem>
             <ToggleGroupItem value="text" aria-label={gt`Add a text label (T)`}>
               <TypeIcon />
